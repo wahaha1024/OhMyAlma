@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Run offline test suite (unit + regression + release gates)
+        run: npm test
+      - name: Static guard - no legacy names or private absolute paths
+        run: |
+          set -euo pipefail
+          if grep -rInE "OhMyToken|ORCA PLUGIN" --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests --exclude-dir=.github .; then
+            echo "::error::legacy brand name found in tracked files"
+            exit 1
+          fi
+          if grep -rInE "/Users/[A-Za-z0-9_-]+/" --exclude-dir=.git --exclude-dir=node_modules --include='*.ts' --include='*.mjs' --include='*.json' --include='*.md' --include='*.js' .; then
+            echo "::error::private absolute path found in tracked files"
+            exit 1
+          fi
