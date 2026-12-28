@@ -203,6 +203,19 @@ Not requested: `tools:register`, `clipboard:write`.
 - **No SSH remote collection.** OpenCode usage is counted through Alma's `opencode-acp` bridge
   records rather than reading a separate local database.
 
+## Performance (measured)
+
+Measured locally on macOS 15.8 (x86_64) / Node 26.15.1. Your numbers scale with database
+and transcript size — the point is that nothing blocks Alma's event loop.
+
+| Scenario | Result |
+| --- | --- |
+| Full scan of a real 26 MB `chat_threads.db` (23 main + 1,426 aux usage rows, including the isolated subprocess spawn) | **176 ms** |
+| Incremental refresh, DB unchanged (host-side `statSync` signature only — no subprocess) | **0.2 ms** |
+| Offline test suite — 19 tests with temporary SQLite fixtures and the WCAG gate | **~1.4 s** |
+| Single-file bundle — `bun build main.ts` (14 modules) | **222.9 KB**, ~11 ms |
+| WCAG 2.1 audit — all 16 themes × 25 semantic slots | ~2.5 ms |
+
 ## Development & testing
 
 ```bash

@@ -187,6 +187,18 @@ npm run sync      # 复制到 ~/.config/alma/plugins/oh-my-alma 并热重载 Alm
 - **不含 Antigravity Auth 或反代**：Antigravity 支持仅为本地只读用量统计。
 - **不做 SSH 远程采集**：OpenCode 用量通过 Alma 的 `opencode-acp` 桥接记录计数，不单独直读其本地库。
 
+## 实测性能
+
+本机实测环境：macOS 15.8（x86_64）/ Node 26.15.1。实际耗时随数据库与会话文件体积变化，关键是不阻塞 Alma 事件循环。
+
+| 场景 | 实测结果 |
+| --- | --- |
+| 真实 26 MB `chat_threads.db` 全量扫描（23 条主记录 + 1,426 条辅助记录，含独立子进程启动） | **176 ms** |
+| 数据库未变化时的增量刷新（宿主侧仅 `statSync` 签名，不拉起子进程） | **0.2 ms** |
+| 离线测试套件：19 项测试（含临时 SQLite Fixture 与 WCAG 门禁） | **约 1.4 s** |
+| 单文件打包：`bun build main.ts`（14 个模块） | **222.9 KB**，约 11 ms |
+| WCAG 2.1 审计：全部 16 套主题 × 25 个语义槽 | 约 2.5 ms |
+
 ## 开发与测试
 
 ```bash
