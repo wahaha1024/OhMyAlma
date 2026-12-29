@@ -1,6 +1,8 @@
 // Event-time real-time throughput, area-true request bars, unified token accounting,
 // and agent/subagent attribution engine (inspired by ccyet/orca-token-monitor).
 
+import { singleTurnContextTokens } from './context-water.mjs';
+
 const AGENT_LABELS = {
   alma: 'Alma',
   claude: 'Claude Code',
@@ -71,10 +73,12 @@ export function buildMonitorSnapshot(records, options = {}) {
     const turnTotal = (r.inputTokens || 0) + (r.outputTokens || 0) + (r.cacheReadTokens || 0) + (r.cacheWriteTokens || 0);
     existing.totalTokens += turnTotal;
     existing.outTokens += (r.outputTokens || 0);
-    const ctx = (r.inputTokens || 0) + (r.cacheReadTokens || 0) + (r.cacheWriteTokens || 0);
-    if (ctx > existing.contextPeak) {
-      existing.contextPeak = ctx;
-      if (r.contextWindow) existing.contextWindow = r.contextWindow;
+    if (!r.isSubagent) {
+      const ctx = singleTurnContextTokens(r);
+      if (ctx > existing.contextPeak) {
+        existing.contextPeak = ctx;
+        if (r.contextWindow) existing.contextWindow = r.contextWindow;
+      }
     }
     if (r.ts > existing.lastTs) existing.lastTs = r.ts;
     existing.turns.push(r);
@@ -122,10 +126,12 @@ export function buildMonitorSnapshot(records, options = {}) {
     cacheWrite += (r.cacheWriteTokens || 0);
     out += (r.outputTokens || 0);
     think += (r.thinkingTokens || 0);
-    const ctx = (r.inputTokens || 0) + (r.cacheReadTokens || 0) + (r.cacheWriteTokens || 0);
-    if (ctx > contextPeak) {
-      contextPeak = ctx;
-      if (r.contextWindow) contextWindow = r.contextWindow;
+    if (!r.isSubagent) {
+      const ctx = singleTurnContextTokens(r);
+      if (ctx > contextPeak) {
+        contextPeak = ctx;
+        if (r.contextWindow) contextWindow = r.contextWindow;
+      }
     }
   }
 

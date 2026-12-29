@@ -204,6 +204,50 @@ async function fetchAlmaApi(path: string, init?: RequestInit) {
   return data;
 }
 
+// 复用现有 network:localhost 权限读取 Alma 原生上下文真值（5s 轻量缓存）
+const ACTIVE_THREAD_CONTEXT_TTL_MS = 5000;
+let activeThreadContext: {
+  threadId: string;
+  contextTokens: number;
+  contextWindow?: number;
+  model?: string;
+  title?: string;
+} | null = null;
+let activeThreadContextTs = 0;
+
+async function fetchActiveThreadContext(threadId: string) {
+  const id = String(threadId || '').trim();
+  if (!id) return null;
+  if (activeThreadContext?.threadId === id && Date.now() - activeThreadContextTs < ACTIVE_THREAD_CONTEXT_TTL_MS) {
+    return activeThreadContext;
+  }
+  let value: typeof activeThreadContext = null;
+  try {
+    const thread = await fetchAlmaApi(`/api/threads/${encodeURIComponent(id)}`);
+    const model = thread?.model ? String(thread.model) : '';
+    if (model) {
+      const usage = await fetchAlmaApi(
+        `/api/threads/${encodeURIComponent(id)}/context-usage?model=${encodeURIComponent(model)}`
+      );
+      const tokens = Math.max(0, Number(usage?.totalTokens || 0));
+      if (tokens > 0) {
+        value = {
+          threadId: id,
+          contextTokens: Math.round(tokens),
+          contextWindow: Number(usage?.contextWindow) > 0 ? Math.round(Number(usage.contextWindow)) : undefined,
+          model,
+          title: thread?.title ? String(thread.title) : undefined,
+        };
+      }
+    }
+  } catch {
+    // 原生接口不可用时静默退回本地记录，绝不阻断扫描
+  }
+  activeThreadContext = value;
+  activeThreadContextTs = Date.now();
+  return value;
+}
+
 async function syncInkstoneCustomThemes(opts: {
   onlyName?: string;
   applyPair?: { light?: string; dark?: string; switchMode?: 'light' | 'dark' };
@@ -387,6 +431,7 @@ export async function activate(context: any) {
       scanAntigravity: true,
       activeThreadId: currentActiveThreadId,
       almaActiveThreads,
+      activeThreadContext: activeThreadContext?.threadId === currentActiveThreadId ? activeThreadContext : undefined,
     });
     const monthRep = buildReport(records, priceBook, { range: 'month', enabledSources });
     const budget = computeBudgetStatus(todayRep.kpis.totalUsd, monthRep.kpis.totalUsd, settings);
@@ -434,21 +479,13 @@ export async function activate(context: any) {
   waterItem.command = `${context.id}.openPanel`;
   waterItem.hide();
 
-  // 创建侧边栏面板与工具栏按钮
+  // 创建侧边栏面板
   const panelHtml = buildPanelHtml(context.extensionPath);
   const panel = context.ui.createPanel({
     id: 'oh-my-alma',
     title: 'OhMyAlma',
     icon: TOOLBAR_ICON_SVG,
     html: panelHtml,
-  });
-
-  const toolbarBtn = context.ui.createToolbarButton({
-    id: 'oh-my-alma',
-    icon: TOOLBAR_ICON_SVG,
-    tooltip: 'OhMyAlma · Token 监控与墨观主题',
-    priority: 15,
-    onClick: () => panel.toggle(),
   });
 
   function postEvent(event: string, payload: any) {
@@ -498,6 +535,7 @@ export async function activate(context: any) {
       priceBook.setHostPrices(scanner.getAlmaPricingCatalog?.() || {});
       invalidateSummaryCache();
       updateStatusBar();
+      if (currentActiveThreadId) void fetchActiveThreadContext(currentActiveThreadId);
       if (notifyPanel && (res.added > 0 || forceDiscovery)) {
         postEvent('usage.changed', { updatedAt: Date.now() });
       }
@@ -666,6 +704,7 @@ export async function activate(context: any) {
       const worktreeRoots = req.worktreeOnly ? getWorktreeRoots() : [];
       const enabledSources = getEnabledSourcesSet();
       const almaActiveThreads = scanner.getAlmaStats?.()?.activeThreads || [];
+      const activeThreadContext = await fetchActiveThreadContext(currentActiveThreadId);
       const report = buildReport(records, priceBook, {
         ...req,
         worktreeRoots,
@@ -676,6 +715,7 @@ export async function activate(context: any) {
         scanAntigravity: true,
         activeThreadId: currentActiveThreadId,
         almaActiveThreads,
+        activeThreadContext,
       });
       const { budget } = getCachedTodayMonth();
       return {
@@ -1056,6 +1096,12 @@ export async function activate(context: any) {
       invalidateSummaryCache();
       updateStatusBar();
       postEvent('usage.changed', { updatedAt: Date.now() });
+      void fetchActiveThreadContext(nextId).then(() => {
+        if (disposed || currentActiveThreadId !== nextId) return;
+        invalidateSummaryCache();
+        updateStatusBar();
+        postEvent('usage.changed', { updatedAt: Date.now() });
+      });
     }
   });
   const modelsChangeSub = context.events.on('provider.models.transform', () => scheduleChatRefresh(true));
@@ -1118,7 +1164,6 @@ export async function activate(context: any) {
       quitSub?.dispose?.();
       themeChangeSub?.dispose?.();
       settingsSub?.dispose?.();
-      toolbarBtn?.dispose?.();
       todayItem?.dispose?.();
       waterItem?.dispose?.();
       panel?.dispose?.();

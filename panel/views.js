@@ -201,7 +201,7 @@
         const expanded = st.ctxExpanded !== false;
         const warnK = Number(cw.warnK || st.warnK || 400);
         const dangerK = Number(cw.dangerK || st.dangerK || 500);
-        const topTokens = Number(list[0]?.contextTokens || 0);
+        const topTokens = Number(cw.top?.contextTokens || list[0]?.contextTokens || 0);
         const maxScale = Math.max(1000, dangerK * 1.4, Math.ceil((topTokens / 1000) / 100) * 100);
         const badgeTxt = level === 'danger'
           ? (zh ? `高危 ≥${dangerK}k` : `Danger ≥${dangerK}k`)
@@ -228,16 +228,30 @@
             const mWarn = Math.min(98, (warnK / maxScale) * 100);
             const brand = IC.getBrandMeta('source', it.source);
             const label = it.label || it.project || it.title || it.session || 'session';
-            const btnTitle = zh ? '在访达中打开工作目录' : 'Open workspace folder';
+            const ctxWindow = Number(it.contextWindow) > 0 ? Number(it.contextWindow) : 1_000_000;
+            const ctxPct = Math.round((Number(it.contextTokens || 0) / ctxWindow) * 100);
+            const tipParts = [];
+            if (it.title) tipParts.push(it.title);
+            if (it.project && it.project !== 'unknown') tipParts.push(it.project);
+            if (it.model && it.model !== 'unknown') tipParts.push(it.model);
+            tipParts.push(`${S.fmtCtxK(it.contextTokens)} / ${S.fmtCtxK(ctxWindow)} (${ctxPct}%)`);
+            if (it.cwd) tipParts.push(zh ? `在访达打开目录: ${it.cwd}` : `Open folder: ${it.cwd}`);
+            const rowTitle = tipParts.join(' · ');
+            const btnTitle = it.cwd
+              ? (zh ? `在访达打开目录: ${it.cwd}` : `Open folder: ${it.cwd}`)
+              : (zh ? '无本地工作目录' : 'No workspace folder');
+            const wsBtn = it.cwd
+              ? `<button type="button" class="ws-btn" data-open-ws="1" data-sess="${S.escHtml(it.session || '')}" data-cwd="${S.escHtml(it.cwd || '')}" data-proj="${S.escHtml(it.project || '')}" data-branch="${S.escHtml(it.branch || '')}" title="${S.escHtml(btnTitle)}" aria-label="${S.escHtml(btnTitle)}">${IC.UI_SVG.external}</button>`
+              : '';
             const curBadge = it.isActiveThread
               ? `<span class="ctx-cur-badge">${zh ? '当前对话' : 'Current'}</span>`
               : '';
             return `<div class="ctx-item">
               <div class="ctx-top">
                 <span class="mini-b" style="--c:${brand.color}">${brand.svg}</span>
-                <span class="ctx-lbl" title="${S.escHtml(it.title || label)}">${S.escHtml(label)}</span>${curBadge}
+                <span class="ctx-lbl" title="${S.escHtml(rowTitle)}">${S.escHtml(label)}</span>${curBadge}
                 <span class="ctx-val">${S.escHtml(S.fmtCtxK(it.contextTokens))}</span>
-                <button type="button" class="ws-btn" data-open-ws="1" data-sess="${S.escHtml(it.session || '')}" data-cwd="${S.escHtml(it.cwd || '')}" data-proj="${S.escHtml(it.project || '')}" data-branch="${S.escHtml(it.branch || '')}" title="${S.escHtml(btnTitle)}" aria-label="${S.escHtml(btnTitle)}">${IC.UI_SVG.external}</button>
+                ${wsBtn}
               </div>
               <div class="ctx-track" title="${zh ? `标线：200k 阶梯价 / ${warnK}k 预警` : `Marks: 200k tier / ${warnK}k warn`}">
                 <div class="ctx-fill${tone}" style="width:${pct.toFixed(1)}%"></div>
@@ -645,7 +659,9 @@
       const cacheWriteTokens = Number(r.cacheWriteTokens || 0);
       const cacheReadTokens = Number(r.cacheReadTokens || 0);
       const total = inputTokens + outputTokens + cacheWriteTokens + cacheReadTokens;
-      const ctxK = Math.round((inputTokens + cacheReadTokens + cacheWriteTokens) / 1000);
+      const cumulativeTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
+      const contextTokens = Number(r.contextTokens || 0);
+      const ctxK = Math.round((contextTokens > 0 ? contextTokens : cumulativeTokens) / 1000);
       const hitDen = inputTokens + cacheReadTokens;
       const hit = hitDen > 0 ? Math.round((cacheReadTokens / hitDen) * 100) : 0;
       const row = {
@@ -667,6 +683,8 @@
         ttftMs: Number(r.ttftMs || 0),
         total,
         speed: Number(r.speed || 0),
+        contextTokens,
+        cumulativeTokens,
         ctxK,
         hit,
         usd: Number(r.usd || 0),

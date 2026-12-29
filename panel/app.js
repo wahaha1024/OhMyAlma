@@ -182,6 +182,12 @@
         ? `<span style="color:var(--ok)">● ${zh ? '成功' : 'OK'}</span>`
         : `<span style="color:var(--danger)">● ${S.escHtml(r.status)}</span>`;
       const projHtml = `${S.escHtml(r.project)}${r.branch ? ` / ${S.escHtml(r.branch)}` : ''}${r.sessionId ? ` · <span class="muted">${S.escHtml(String(r.sessionId).slice(0, 12))}</span>` : ''}`;
+      const stepCtx = Number(r.contextTokens || 0);
+      const cumIn = Number(r.cumulativeTokens || (Number(r.inputTokens || 0) + Number(r.cacheReadTokens || 0) + Number(r.cacheWriteTokens || 0)));
+      const ctxHtml = stepCtx > 0 && Math.abs(stepCtx - cumIn) > 1000
+        ? kv(zh ? '单步上下文' : 'Step Context', S.fmtCompactTok(stepCtx)) +
+          kv(zh ? '整轮累计输入' : 'Turn Cumulative In', S.fmtCompactTok(cumIn))
+        : kv(zh ? '上下文水位' : 'Context', `${r.ctxK}k`);
       openDialog({
         title: zh ? '请求详情' : 'Request Detail',
         sub: new Date(r.ts || Date.now()).toLocaleString(zh ? 'zh-CN' : 'en-US'),
@@ -191,7 +197,7 @@
           kv(zh ? '项目 · 会话' : 'Project · Sess', projHtml) +
           kv(zh ? '输入 / 缓存读 / 写' : 'In / CR / CW', `${S.fmtCompactTok(r.inputTokens)} / ${S.fmtCompactTok(r.cacheReadTokens)} / ${S.fmtCompactTok(r.cacheWriteTokens)}`) +
           kv(zh ? '输出 / 思考' : 'Out / Think', `${S.fmtCompactTok(r.outputTokens)} / ${S.fmtCompactTok(r.thinkingTokens)}`) +
-          kv(zh ? '上下文水位' : 'Context', `${r.ctxK}k`) +
+          ctxHtml +
           kv(zh ? '缓存命中率' : 'Cache Hit', `${r.hit}%`) +
           kv(zh ? '首字 / 总耗时' : 'TTFT / Dur', `${fmtSec(r.ttftMs)} / ${fmtSec(r.durationMs)}`) +
           kv(zh ? '速度' : 'Speed', r.speed ? `${Math.round(r.speed)} tok/s` : '—') +
@@ -199,7 +205,7 @@
           kv(zh ? '状态' : 'Status', stHtml),
         actions: [
           {
-            label: zh ? '打开会话 / 工作树' : 'Open Workspace',
+            label: zh ? '打开工作目录' : 'Open Folder',
             onClick: () => {
               closeDialog();
               viewCallbacks.onOpenWorkspace({ session: r.sessionId || '', cwd: r.cwd || '', project: r.project || '', branch: r.branch || '' });

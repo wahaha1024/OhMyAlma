@@ -9,8 +9,10 @@ import test from 'node:test';
 import { createAlmaSourceScanner } from '../src/alma-source.mjs';
 import { openReadOnlySqlite } from '../src/sqlite-compat.mjs';
 import { createPriceBook } from '../src/pricing.mjs';
-import { createScanner } from '../src/scanner.mjs';
-import { evaluateContextWater } from '../src/context-water.mjs';
+import { createScanner, parseJsonlLine } from '../src/scanner.mjs';
+import { buildContextAlertTooltip, evaluateContextWater } from '../src/context-water.mjs';
+import { buildMonitorSnapshot } from '../src/monitor.mjs';
+import { evaluateContextWatermark } from '../src/report.mjs';
 import { INKSTONE_THEMES } from '../src/inkstone-themes.mjs';
 import { TEXZI_ORIGAMI_THEMES } from '../src/texzi-origami-themes.mjs';
 import {
@@ -46,6 +48,13 @@ function createTempAlmaFixture() {
       workspace_id TEXT,
       is_generating INTEGER DEFAULT 0,
       updated_at TEXT
+    );
+    CREATE TABLE chat_messages (
+      id TEXT PRIMARY KEY,
+      thread_id TEXT,
+      message TEXT,
+      metadata TEXT,
+      created_at TEXT
     );
     CREATE TABLE usage_records (
       id TEXT PRIMARY KEY,
@@ -124,6 +133,11 @@ function createTempAlmaFixture() {
 
   const nowIsoStart = '2026-12-28T03:00:00.000Z';
   const nowIsoEnd = '2026-12-28T03:00:05.000Z';
+
+  // usage_records 是整轮多次调用累计值，chat_messages.metadata.usage.inputTokens 才是单次上下文占用
+  db.prepare('INSERT INTO chat_messages VALUES (?, ?, ?, ?, ?)').run(
+    'm-1', 'th-1', '{}', JSON.stringify({ usage: { inputTokens: 1800 } }), nowIsoEnd
+  );
 
   // 1. 主记录：input 包含 cached + cacheWrite，output 包含 reasoning（5000 + 1000 == 6000）
   db.prepare('INSERT INTO usage_records VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
@@ -406,6 +420,7 @@ test('alma-source fixture: 5-dim token split, dynamic ACP dedupe, opencode-acp p
     assert.equal(u1.outputTokens, 600, '1000 - 400(reasoning)');
     assert.equal(u1.thinkingTokens, 400);
     assert.equal(u1.durationMs, 5000);
+    assert.equal(u1.contextTokens, 1800, 'context occupancy must come from chat_messages.metadata.usage.inputTokens, not summed usage_records');
     assert.equal(u1.contextWindow, 1048576, 'should read authoritative 1M window from providers.available_models, not 128k regex');
 
     const u3 = first.records.find(r => r.id === 'alma:u-3');
@@ -769,6 +784,81 @@ test('context-water supports alma label, cacheWrite inclusion, and activeThreadI
   assert.match(res.active[0].label, /^Alma · /);
 });
 
+test('context-water uses real per-request contextTokens for Alma and avoids false high-water alerts', () => {
+  const now = Date.now();
+  const res = evaluateContextWater({
+    now,
+    warnK: 400,
+    dangerK: 500,
+    activeThreadId: 'my6sjnqyykiwzi4du3z',
+    records: [
+      {
+        source: 'alma',
+        sessionId: 'my6sjnqyykiwzi4du3z',
+        sessionTitle: 'Room lane · Developer · 插件',
+        project: 'coding',
+        contextWindow: 400_000,
+        // 同轮多次 API 调用累计 1,504,188，但真实上下文只有 113,683
+        inputTokens: 1_390_476,
+        cacheReadTokens: 1_283_712,
+        contextTokens: 113_683,
+        ts: now - 8_000,
+      },
+      {
+        source: 'alma',
+        sessionId: 'my7yxcvyfz9f307uenr',
+        sessionTitle: '开发: 移除输入框左侧 toolbarBtn',
+        project: 'coding',
+        contextWindow: 400_000,
+        inputTokens: 113_507,
+        cacheReadTokens: 420_736,
+        contextTokens: 40_252,
+        ts: now - 6_000,
+      },
+      {
+        source: 'alma',
+        sessionId: 'alma-aux-tool',
+        isSubagent: true,
+        project: 'coding',
+        inputTokens: 6_600,
+        contextTokens: 6_600,
+        ts: now - 1_000,
+      },
+    ],
+  });
+  assert.equal(res.level, 'normal', 'summed multi-call usage_records must not trigger false danger');
+  assert.equal(res.exceeded.length, 0);
+  assert.equal(res.active.length, 2, 'aux subagent requests must be excluded');
+  assert.equal(res.active[0].contextTokens, 113_683);
+  assert.equal(res.active[0].isActiveThread, true);
+  assert.match(res.active[0].label, /当前对话|Room lane/);
+  assert.notEqual(res.active[0].label, res.active[1].label, 'threads sharing a workspace must be distinguishable');
+  assert.match(res.active[1].label, /开发: 移除/);
+  assert.match(buildContextAlertTooltip([res.active[0]], 500), /28%/);
+});
+
+test('context-water keys Alma by full thread ID so similar prefixes do not mis-pin active session', () => {
+  const now = Date.now();
+  const res = evaluateContextWater({
+    now,
+    activeThreadId: 'th-common-AAA',
+    records: [
+      {
+        source: 'alma', sessionId: 'th-common-AAA', project: 'coding',
+        inputTokens: 20_000, contextTokens: 20_000, ts: now - 5_000,
+      },
+      {
+        source: 'alma', sessionId: 'th-common-BBB', project: 'coding',
+        inputTokens: 430_000, contextTokens: 430_000, ts: now - 3_000,
+      },
+    ],
+  });
+  assert.equal(res.active.length, 2);
+  assert.equal(res.active.find(s => s.session === 'th-common-AAA')?.isActiveThread, true);
+  assert.equal(res.active.find(s => s.session === 'th-common-BBB')?.isActiveThread, undefined);
+  assert.equal(res.level, 'warn', 'only genuinely large single-request context should warn');
+});
+
 test('computeBudgetStatus and mergeThemeStylesPatch preserve existing styles and user font', () => {
   const b = computeBudgetStatus(8.5, 50, { dailyBudgetUsd: 10, monthlyBudgetUsd: 200 });
   assert.equal(b.level, 'warn');
@@ -900,4 +990,128 @@ test('release gate: no legacy brand assets, no private paths and full theme gall
   }
   assert.match(readFileSync(join(ROOT, 'README.md'), 'utf8'), /README\.zh-CN\.md/, 'English README must link to Chinese README');
   assert.match(readFileSync(join(ROOT, 'README.zh-CN.md'), 'utf8'), /README\.md/, 'Chinese README must link to English README');
+});
+
+test('alma-source prefers agent_op_traces.context_tokens and over200k pricing is not triggered by cumulative usage', async () => {
+  const { dir, dbPath } = createTempAlmaFixture();
+  const alma = createAlmaSourceScanner(dir);
+  const book = createPriceBook(dir);
+  try {
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE agent_op_traces (
+        id TEXT PRIMARY KEY, message_id TEXT, thread_id TEXT,
+        model TEXT, context_tokens INTEGER, updated_at TEXT
+      );
+    `);
+    db.prepare('INSERT INTO agent_op_traces VALUES (?, ?, ?, ?, ?, ?)').run(
+      'op-1', 'm-1', 'th-1', 'armor/auto-deepseek-v4.1-flash', 113_683, '2026-12-28T03:00:05.000Z'
+    );
+    db.prepare('INSERT INTO agent_op_traces VALUES (?, ?, ?, ?, ?, ?)').run(
+      'op-1b', 'm-1', 'th-1', 'armor/auto-deepseek-v4.1-flash', 108_214, '2026-12-28T03:00:06.000Z'
+    );
+    // 模拟整轮多步累计 1,504,188（含缓存 1,283,712），真实单步上下文仅 108,214
+    db.prepare('UPDATE usage_records SET input_tokens = ?, cached_input_tokens = ?, total_tokens = ? WHERE id = ?')
+      .run(1_504_188, 1_283_712, 1_505_188, 'u-1');
+    db.prepare('UPDATE providers SET available_models = ? WHERE id = ?').run(JSON.stringify([{
+      id: 'armor/auto-deepseek-v4.1-flash',
+      capabilities: {
+        contextWindow: 1_048_576,
+        pricing: {
+          input: 0.3, output: 1.2, cacheRead: 0.01,
+          over200k: { input: 0.6, output: 2.4, cacheRead: 0.02 },
+        },
+      },
+    }]), 'magpie');
+    db.close();
+
+    const res = await alma.scan({ almaDbPath: dbPath, includeAlmaAux: true, dedupeAlmaAcp: true });
+    assert.equal(res.stats.mainCount, 2, 'scalar subquery must not duplicate usage_records rows');
+    const u1 = res.records.find(r => r.id === 'alma:u-1');
+    assert.equal(u1.contextTokens, 108_214, 'latest agent_op_traces.context_tokens must win');
+    book.setHostPrices(alma.getPricingCatalog());
+    const cost = book.estimateTurnCost(u1);
+    assert.equal(cost.over200k, false, 'cumulative multi-step input must not trigger over200k tier');
+  } finally {
+    alma.dispose();
+    if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('report passes activeThreadContext and global max top is never masked by active[0]', () => {
+  const now = Date.now();
+  const records = [
+    {
+      source: 'alma', sessionId: 'th-current', sessionTitle: '当前会话', project: 'coding',
+      inputTokens: 10_000, cacheReadTokens: 20_000, contextTokens: 32_000,
+      contextWindow: 400_000, ts: now - 2_000,
+    },
+    {
+      source: 'alma', sessionId: 'th-real-danger', sessionTitle: '高危会话', project: 'coding',
+      inputTokens: 520_000, cacheReadTokens: 0, contextTokens: 520_000,
+      contextWindow: 1_000_000, ts: now - 4_000,
+    },
+  ];
+  const cw = evaluateContextWatermark(records, now, 400, 500, {
+    activeThreadId: 'th-current',
+    almaActiveThreads: [{ id: 'th-current' }],
+  });
+  assert.equal(cw.active[0].isActiveThread, true);
+  assert.equal(cw.active[0].contextTokens, 32_000);
+  assert.equal(cw.top.contextTokens, 520_000, 'top must be global max, not active[0]');
+  assert.equal(cw.level, 'danger', 'active[0] low watermark must not mask other dangerous sessions');
+  assert.equal(cw.exceeded.length, 1);
+
+  // 原生 context-usage 真值补入当前会话（无 usage_records 行时也不漏报）
+  const native = evaluateContextWatermark([], now, 400, 500, {
+    activeThreadId: 'th-native',
+    activeThreadContext: { threadId: 'th-native', contextTokens: 36_069, contextWindow: 400_000, title: '插件' },
+  });
+  assert.equal(native.active.length, 1);
+  assert.equal(native.active[0].isActiveThread, true);
+  assert.equal(native.active[0].contextTokens, 36_069);
+  assert.equal(native.active[0].contextWindow, 400_000);
+  assert.equal(native.level, 'normal');
+});
+
+test('monitor contextPeak uses real per-step context and ignores subagent streams', () => {
+  const now = Date.now();
+  const snap = buildMonitorSnapshot([
+    {
+      source: 'alma', sessionId: 'th-1', model: 'test',
+      inputTokens: 1_390_476, cacheReadTokens: 1_283_712, contextTokens: 113_683,
+      contextWindow: 1_000_000, outputTokens: 2_000, ts: now - 3_000,
+    },
+    {
+      source: 'alma', sessionId: 'th-1', model: 'test', isSubagent: true,
+      inputTokens: 600_000, cacheReadTokens: 0, contextTokens: 600_000,
+      contextWindow: 1_000_000, outputTokens: 1_000, ts: now - 2_000,
+    },
+  ], { now });
+  assert.equal(snap.totals.contextPeak, 113_683, 'contextPeak must use real single-step context, not cumulative input');
+  assert.equal(snap.totals.contextPct, 11);
+  assert.equal(snap.sessions[0].contextPeak, 113_683);
+});
+
+test('scanner normalizes inclusive cached input for Gemini and OpenAI compatible payloads', () => {
+  const gemini = parseJsonlLine(
+    JSON.stringify({ usageMetadata: { promptTokenCount: 1000, cachedContentTokenCount: 600, candidatesTokenCount: 100 } }),
+    'gemini', '/tmp/gemini.jsonl'
+  );
+  assert.equal(gemini.inputTokens, 400, 'Gemini promptTokenCount includes cachedContentTokenCount');
+  assert.equal(gemini.cacheReadTokens, 600);
+
+  const openai = parseJsonlLine(
+    JSON.stringify({ usage: { prompt_tokens: 1000, cached_tokens: 600, completion_tokens: 100 } }),
+    'extra', '/tmp/extra.jsonl'
+  );
+  assert.equal(openai.inputTokens, 400, 'OpenAI prompt_tokens includes cached_tokens');
+  assert.equal(openai.cacheReadTokens, 600);
+
+  const claude = parseJsonlLine(
+    JSON.stringify({ usage: { input_tokens: 400, cache_read_input_tokens: 600, output_tokens: 100 } }),
+    'claude', '/tmp/claude.jsonl'
+  );
+  assert.equal(claude.inputTokens, 400, 'Claude input_tokens is already fresh input');
+  assert.equal(claude.cacheReadTokens, 600);
 });
